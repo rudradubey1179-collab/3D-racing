@@ -64,10 +64,14 @@ npx tsx --test src/game/openWorldRules.test.ts
 
 ## Tech Stack
 
-- **3D Engine:** Three.js (`RoomEnvironment` IBL, procedural PBR `CanvasTexture` maps, `EffectComposer` + high-threshold `UnrealBloomPass` on hardware GPUs)
+- **3D Engine & Assets:** Three.js loading local `.glb`/`.gltf` models (`car.glb`, `env.glb`, photogrammetry boulders, moss rock sets, and grass via Draco decoding), Poly Haven `.hdr` IBL skyboxes (`day.hdr`, `dusk.hdr`, `night.hdr`), and Poly Haven PBR diffuse/normal/roughness maps (`asphalt_02`, `coast_sand_rocks_02`)
+- **Lighting & Post-Processing:** `ACESFilmicToneMapping`, wet-road planar `Reflector` with dampness shader, `EffectComposer` + `N8AO` ambient occlusion + `UnrealBloomPass` + `OutputPass` (hardware GPUs)
+- **Physics:** Decoupled **Rapier3D** (`@dimforge/rapier3d-compat`) WASM world with static terrain trimesh, city/boulder cuboids, dynamic vehicle chassis, and kinematic traffic/rival bodies
 - **UI:** React 19, Tailwind CSS v4, Lucide Icons
 - **Build & Tooling:** Vite, TypeScript, Node test runner (`tsx`)
 - **Audio:** Web Audio API procedural synthesis
+
+See `public/CREDITS.md` for full third-party asset attribution and licenses.
 
 ## Privacy & Data
 

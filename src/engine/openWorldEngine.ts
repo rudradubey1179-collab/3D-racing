@@ -1,16 +1,8 @@
 import * as THREE from 'three';
-import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
-import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
-import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
-import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { CAR_ROSTER, getCarSpec, type CarClassId } from '../game/carRoster';
 import {
-  createOpenCarState,
+  computeGear,
   normalizeAngle,
-  resolveOpenCarCollision,
-  stepOpenCarPhysics,
-  type OpenCarState,
   type OpenInputState,
 } from '../game/openPhysics';
 import {
@@ -19,15 +11,17 @@ import {
   type EventMarker,
   type ZoneId,
 } from '../world/openWorldMap';
-import { buildOpenWorldScene, type BuiltOpenWorld } from '../world/worldSceneBuilder';
-import { createWorldTextures, type WorldTextureSet } from './worldTextures';
-import { buildCarModel, type OpenCarRig } from './carModels';
+import { buildGlbOpenWorld, type BuiltGlbWorld } from '../world/glbWorldBuilder';
 import {
-  createGradientSkyDome,
-  MOOD_CONFIGS,
-  type LightingMood,
-} from './moodLighting';
+  instantiateGlbCar,
+  loadAllWorldAssets,
+  type GlbCarRig,
+  type LoadedWorldAssets,
+} from './assetLoader';
+import { createPostPipeline, type PostPipeline } from './postProcessing';
+import { MOOD_CONFIGS, type LightingMood } from './moodLighting';
 import { RaceEffectsSystem } from './particleSystem';
+import { RapierPhysicsWorld } from '../physics/rapierWorld';
 import { OpenWorldAudio } from '../game/openAudio';
 import {
   loadRecords,
@@ -43,9 +37,33 @@ import type {
   OpenHudSnapshot,
 } from '../game/openTypes';
 
+interface VehicleRuntimeState {
+  id: string;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  speed: number;
+  steerAngle: number;
+  wheelSpin: number;
+  suspensionY: number;
+  pitch: number;
+  roll: number;
+  rpmNorm: number;
+  gear: number;
+  boost: number;
+  boosting: boolean;
+  drifting: boolean;
+  airborne: boolean;
+  surface: string;
+}
+
 interface VehicleEntity {
-  state: OpenCarState;
-  rig: OpenCarRig;
+  state: VehicleRuntimeState;
+  rig: GlbCarRig;
   specId: CarClassId;
   roadId?: string;
   roadT?: number;
@@ -77,41 +95,67 @@ function detectSoftwareGl(): boolean {
   }
 }
 
+function makeVehicleState(id: string, x: number, y: number, z: number, yaw: number): VehicleRuntimeState {
+  return {
+    id,
+    x,
+    y,
+    z,
+    yaw,
+    vx: 0,
+    vy: 0,
+    vz: 0,
+    speed: 0,
+    steerAngle: 0,
+    wheelSpin: 0,
+    suspensionY: 0,
+    pitch: 0,
+    roll: 0,
+    rpmNorm: 0.14,
+    gear: 1,
+    boost: 1,
+    boosting: false,
+    drifting: false,
+    airborne: false,
+    surface: 'asphalt',
+  };
+}
+
 export class OpenWorldEngine {
   readonly map = new OpenWorldMap();
   private mountEl: HTMLElement;
   private onHud: (snap: OpenHudSnapshot) => void;
 
   private renderer: THREE.WebGLRenderer;
-  private composer: EffectComposer | null = null;
-  private bloomPass: UnrealBloomPass | null = null;
+  private postPipeline: PostPipeline | null = null;
   private scene: THREE.Scene;
   private camera: THREE.PerspectiveCamera;
-  private skyDome: ReturnType<typeof createGradientSkyDome>;
   private hemiLight: THREE.HemisphereLight;
   private sunLight: THREE.DirectionalLight;
-  private envTarget: THREE.WebGLRenderTarget;
-  private textures: WorldTextureSet;
-  private world: BuiltOpenWorld;
-  private effects: RaceEffectsSystem;
+  private assets: LoadedWorldAssets | null = null;
+  private world: BuiltGlbWorld | null = null;
+  private physics: RapierPhysicsWorld | null = null;
+  private effects: RaceEffectsSystem | null = null;
   private audio = new OpenWorldAudio();
   private isSoftwareGl: boolean;
+  private loadingProgress = 0;
+  private ready = false;
 
-  private player!: VehicleEntity;
+  private player: VehicleEntity | null = null;
   private traffic: VehicleEntity[] = [];
   private rivals: VehicleEntity[] = [];
   private carSwitchAnim = 1.0;
 
-  private currentCarId: CarClassId = 'jdm-coupe';
+  private currentCarId: CarClassId = 'hypercar';
   private currentPaintIdx = 0;
   private mood: LightingMood = 'day';
   private mode: AppMode = 'title';
   private cameraMode: OpenCameraMode = 'chase';
   private camPos = new THREE.Vector3();
   private camLook = new THREE.Vector3();
-  private orbitAngle = 0.72;
-  private photoYaw = 0.75;
-  private photoPitch = 0.24;
+  private orbitAngle = 0.65;
+  private photoYaw = 0.65;
+  private photoPitch = 0.22;
   private photoDragActive = false;
   private lastDragX = 0;
   private lastDragY = 0;
@@ -129,20 +173,18 @@ export class OpenWorldEngine {
   private cueText: string | null = null;
   private cueTimer = 0;
 
-  // Drift live scoring
   private driftScore = 0;
   private driftMult = 1;
   private driftIdleTimer = 0;
   private driftActive = false;
 
-  // Active Event state
   private activeEvent: EventMarker | null = null;
   private eventCountdown = 0;
   private eventLastCount = 4;
   private eventElapsedMs = 0;
   private eventWaypointIdx = 0;
   private eventLap = 1;
-  private eventMarkerMesh: THREE.Mesh;
+  private eventMarkerMesh: THREE.Mesh | null = null;
   private trapCooldowns: Record<string, number> = {};
   private records: PersonalRecords;
   private finishSummary: OpenHudSnapshot['finishSummary'] = null;
@@ -183,30 +225,20 @@ export class OpenWorldEngine {
     this.scene.background = new THREE.Color(MOOD_CONFIGS.day.fogColor);
     this.scene.fog = new THREE.FogExp2(MOOD_CONFIGS.day.fogColor, MOOD_CONFIGS.day.fogDensity);
 
-    this.camera = new THREE.PerspectiveCamera(60, w / h, 0.35, 2200);
+    this.camera = new THREE.PerspectiveCamera(58, w / h, 0.3, 2400);
 
-    // Subtle diffused sky dome (zero blinding sun disc blowout)
-    this.skyDome = createGradientSkyDome();
-    this.scene.add(this.skyDome.mesh);
-
-    // Studio IBL reflections via RoomEnvironment
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.envTarget = pmrem.fromScene(new RoomEnvironment(), 0.04);
-    this.scene.environment = this.envTarget.texture;
-    pmrem.dispose();
-
-    // Balanced lighting rig
+    // Balanced lighting rig complementing Poly Haven .hdr IBL
     this.hemiLight = new THREE.HemisphereLight(
       MOOD_CONFIGS.day.hemiSky,
       MOOD_CONFIGS.day.hemiGround,
-      MOOD_CONFIGS.day.hemiIntensity,
+      MOOD_CONFIGS.day.hemiIntensity * 0.65,
     );
     this.scene.add(this.hemiLight);
 
     this.sunLight = new THREE.DirectionalLight(MOOD_CONFIGS.day.sunColor, MOOD_CONFIGS.day.sunIntensity);
     this.sunLight.castShadow = !this.isSoftwareGl;
-    this.sunLight.shadow.mapSize.set(1024, 1024);
-    const d = 46;
+    this.sunLight.shadow.mapSize.set(2048, 2048);
+    const d = 52;
     this.sunLight.shadow.camera.left = -d;
     this.sunLight.shadow.camera.right = d;
     this.sunLight.shadow.camera.top = d;
@@ -218,49 +250,6 @@ export class OpenWorldEngine {
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
 
-    this.textures = createWorldTextures(this.renderer.capabilities.getMaxAnisotropy());
-    this.world = buildOpenWorldScene(this.map, this.textures, this.isSoftwareGl);
-    this.scene.add(this.world.group);
-
-    // Subtle world-space event checkpoint beacon ring
-    const mkGeo = new THREE.TorusGeometry(4.2, 0.28, 10, 28);
-    mkGeo.rotateX(Math.PI / 2);
-    this.eventMarkerMesh = new THREE.Mesh(
-      mkGeo,
-      new THREE.MeshStandardMaterial({
-        color: 0xff9f0a,
-        emissive: 0xff9f0a,
-        emissiveIntensity: 1.8,
-        transparent: true,
-        opacity: 0.85,
-      }),
-    );
-    this.eventMarkerMesh.visible = false;
-    this.scene.add(this.eventMarkerMesh);
-
-    this.effects = new RaceEffectsSystem(this.textures.smokeMap);
-    this.scene.add(this.effects.group);
-
-    this.spawnPlayer(this.map.playerSpawn.x, this.map.playerSpawn.y, this.map.playerSpawn.z, this.map.playerSpawn.yaw);
-    this.spawnTraffic();
-    this.applyMood('day');
-    this.updateTitleCamera();
-
-    // Subtle high-threshold UnrealBloomPass ONLY on GPUs (never blows out sky or road)
-    if (!this.isSoftwareGl) {
-      this.composer = new EffectComposer(this.renderer);
-      this.composer.addPass(new RenderPass(this.scene, this.camera));
-      this.bloomPass = new UnrealBloomPass(
-        new THREE.Vector2(Math.floor(w / 2), Math.floor(h / 2)),
-        MOOD_CONFIGS.day.bloomStrength,
-        0.35,
-        1.12,
-      );
-      this.composer.addPass(this.bloomPass);
-      this.composer.addPass(new OutputPass());
-      this.renderer.compile(this.scene, this.camera);
-    }
-
     window.addEventListener('keydown', this.handleKeyDown);
     window.addEventListener('keyup', this.handleKeyUp);
     window.addEventListener('blur', this.clearHeld);
@@ -270,73 +259,156 @@ export class OpenWorldEngine {
     this.resizeObserver = new ResizeObserver(() => this.handleResize());
     this.resizeObserver.observe(mountEl);
 
-    const params = new URLSearchParams(window.location.search);
-    const initialMood = params.get('mood') as LightingMood | null;
-    if (initialMood && MOOD_CONFIGS[initialMood]) {
-      this.applyMood(initialMood);
-    }
-    if (params.get('autostart') === '1') {
-      this.enterDriveMode(false);
-    } else {
-      document.body.dataset.state = 'title';
-    }
-
-    this.lastTime = performance.now();
+    document.body.dataset.state = 'loading';
     this.emitHud();
-    if (this.composer) this.composer.render();
-    else this.renderer.render(this.scene, this.camera);
-    this.scheduleNextFrame();
+    void this.initAsync(w, h);
+  }
+
+  private async initAsync(w: number, h: number): Promise<void> {
+    try {
+      const assets = await loadAllWorldAssets(this.renderer, (pct) => {
+        if (this.disposed) return;
+        this.loadingProgress = pct;
+        this.emitHud();
+      });
+      if (this.disposed) {
+        assets.dispose();
+        return;
+      }
+      this.assets = assets;
+
+      // Build zero-primitive GLB open world + wet-road reflector
+      this.world = buildGlbOpenWorld(this.map, assets, this.isSoftwareGl);
+      this.scene.add(this.world.group);
+
+      // Subtle glowing waypoint ring for active race checkpoints
+      const mkGeo = new THREE.RingGeometry(4.6, 5.4, 36);
+      mkGeo.rotateX(-Math.PI / 2);
+      this.eventMarkerMesh = new THREE.Mesh(
+        mkGeo,
+        new THREE.MeshBasicMaterial({
+          color: 0xff9f0a,
+          transparent: true,
+          opacity: 0.9,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+          polygonOffset: true,
+          polygonOffsetFactor: -4,
+          polygonOffsetUnits: -4,
+        }),
+      );
+      this.eventMarkerMesh.visible = false;
+      this.scene.add(this.eventMarkerMesh);
+
+      this.effects = new RaceEffectsSystem(assets.textures.smokeMap);
+      this.scene.add(this.effects.group);
+
+      // Initialize decoupled Rapier3D WASM physics world with separate colliders
+      this.physics = await RapierPhysicsWorld.create(
+        this.map,
+        this.map.playerSpawn,
+        this.world.terrainCollider,
+        this.world.cityColliders,
+      );
+      if (this.disposed) return;
+
+      this.spawnPlayer(
+        this.map.playerSpawn.x,
+        this.map.playerSpawn.y,
+        this.map.playerSpawn.z,
+        this.map.playerSpawn.yaw,
+      );
+      this.spawnTraffic();
+
+      const params = new URLSearchParams(window.location.search);
+      const initialMood = params.get('mood') as LightingMood | null;
+      this.applyMood(initialMood && MOOD_CONFIGS[initialMood] ? initialMood : 'day');
+      this.updateTitleCamera();
+
+      // Post-processing: N8AO + UnrealBloomPass + OutputPass (hardware GPUs only)
+      if (!this.isSoftwareGl) {
+        this.postPipeline = createPostPipeline(
+          this.renderer,
+          this.scene,
+          this.camera,
+          w,
+          h,
+          MOOD_CONFIGS[this.mood].bloomStrength,
+        );
+        this.renderer.compile(this.scene, this.camera);
+      }
+
+      if (params.get('autostart') === '1') {
+        this.enterDriveMode(false);
+      } else {
+        this.mode = 'title';
+        document.body.dataset.state = 'title';
+      }
+
+      this.ready = true;
+      this.loadingProgress = 1;
+      this.lastTime = performance.now();
+      this.emitHud();
+
+      if (this.postPipeline) this.postPipeline.render();
+      else this.renderer.render(this.scene, this.camera);
+
+      this.scheduleNextFrame();
+    } catch (err) {
+      console.error('Failed to initialize open-world assets:', err);
+    }
   }
 
   private spawnPlayer(x: number, y: number, z: number, yaw: number): void {
+    if (!this.assets) return;
     const spec = getCarSpec(this.currentCarId);
     const paint = spec.paints[this.currentPaintIdx] ?? spec.paints[0];
     if (this.player) {
       this.scene.remove(this.player.rig.root);
       this.player.rig.dispose();
     }
-    const rig = buildCarModel(spec, paint, this.textures, false);
+    const rig = instantiateGlbCar(this.assets, spec, paint, false);
     const cfg = MOOD_CONFIGS[this.mood];
     rig.headlightBeams.visible = cfg.headlightsOn;
     rig.headlightMat.emissiveIntensity = cfg.headlightsOn ? 2.6 : 1.3;
     this.scene.add(rig.root);
-    const state = createOpenCarState('player', spec, x, y, z, yaw);
+
+    this.physics?.teleportPlayer(x, y, z, yaw);
+    const state = makeVehicleState('player', x, y, z, yaw);
     this.player = { state, rig, specId: spec.id };
     this.audio.setCarVoice(spec);
     this.syncVehicleMesh(this.player, 0, false);
   }
 
   private spawnTraffic(): void {
+    if (!this.assets) return;
     for (const t of this.traffic) {
       this.scene.remove(t.rig.root);
       t.rig.dispose();
     }
     this.traffic = [];
 
-    const specs: CarClassId[] = ['gt-sedan', 'retro-compact', 'jdm-coupe', 'rally'];
-    const trafficColors = ['#c9ced6', '#4a5568', '#8a4f3f', '#3b5c4d', '#2b4768', '#a89a82'];
-    const count = 8;
+    const specs: CarClassId[] = ['gt-sedan', 'jdm-coupe', 'rally', 'muscle'];
+    const trafficColors = ['#cfd4dc', '#4a5568', '#9c3f34', '#2e5d4a', '#2b4a70', '#b8a990'];
+    const count = 6;
     for (let i = 0; i < count; i++) {
-      const roadId = i < 5 ? 'highway' : 'downtown';
-      const roadT = (i * (roadId === 'highway' ? 0.19 : 0.31) + 0.12) % 1;
+      const roadId = i < 4 ? 'highway' : 'downtown';
+      const roadT = (i * (roadId === 'highway' ? 0.23 : 0.37) + 0.14) % 1;
       const pt = this.map.getRoadPoint(roadId, roadT);
       const laneOffset = roadId === 'highway' ? 4.2 : 3.6;
       const spec = getCarSpec(specs[i % specs.length]);
       const paint = { name: 'Traffic', hex: trafficColors[i % trafficColors.length], caliper: '#333', accent: '#1d2026' };
-      const rig = buildCarModel(spec, paint, this.textures, true);
-      const cfg = MOOD_CONFIGS[this.mood];
-      rig.headlightBeams.visible = cfg.headlightsOn;
+      const rig = instantiateGlbCar(this.assets, spec, paint, true);
+      rig.headlightBeams.visible = MOOD_CONFIGS[this.mood].headlightsOn;
       this.scene.add(rig.root);
-      const state = createOpenCarState(
-        `traffic-${i}`,
-        spec,
-        pt.x + pt.rx * laneOffset,
-        pt.y,
-        pt.z + pt.rz * laneOffset,
-        Math.atan2(pt.tx, pt.tz),
-      );
+
+      const x = pt.x + pt.rx * laneOffset;
+      const z = pt.z + pt.rz * laneOffset;
+      const yaw = Math.atan2(pt.tx, pt.tz);
+      const id = `traffic-${i}`;
+      this.physics?.registerKinematicVehicle(id, 'traffic', x, pt.y, z, yaw);
       this.traffic.push({
-        state,
+        state: makeVehicleState(id, x, pt.y, z, yaw),
         rig,
         specId: spec.id,
         roadId,
@@ -354,11 +426,13 @@ export class OpenWorldEngine {
       r.rig.dispose();
     }
     this.rivals = [];
+    this.physics?.clearRivals();
   }
 
   // ---- Public UI Actions ----
 
   enterDriveMode(unlockAudio = true): void {
+    if (!this.ready || !this.player) return;
     if (unlockAudio) this.audio.unlock();
     this.mode = 'playing';
     document.body.dataset.state = 'playing';
@@ -375,32 +449,31 @@ export class OpenWorldEngine {
   }
 
   openGarageFromTitle(): void {
+    if (!this.ready || !this.player) return;
     this.audio.unlock();
     this.mode = 'playing';
     document.body.dataset.state = 'playing';
     this.garageOpen = true;
     this.mapOpen = false;
     this.cameraMode = 'photo';
-    this.photoYaw = this.player.state.yaw - 0.58;
+    this.photoYaw = this.player.state.yaw - 0.62;
     this.photoPitch = 0.22;
     this.emitHud();
   }
 
   selectCar(carId: CarClassId): void {
-    if (carId === this.currentCarId) return;
+    if (!this.player || carId === this.currentCarId) return;
     this.currentCarId = carId;
     this.currentPaintIdx = 0;
     const s = this.player.state;
-    const oldVx = s.vx, oldVz = s.vz;
     this.spawnPlayer(s.x, s.y, s.z, s.yaw);
-    this.player.state.vx = oldVx * 0.7;
-    this.player.state.vz = oldVz * 0.7;
     this.carSwitchAnim = 0.01;
     this.audio.playTone(540, 0.14, 0.12);
     this.emitHud();
   }
 
   selectPaint(index: number): void {
+    if (!this.player) return;
     const spec = getCarSpec(this.currentCarId);
     const safeIdx = Math.max(0, Math.min(spec.paints.length - 1, index));
     this.currentPaintIdx = safeIdx;
@@ -414,31 +487,40 @@ export class OpenWorldEngine {
   applyMood(mood: LightingMood): void {
     this.mood = mood;
     const cfg = MOOD_CONFIGS[mood];
-    this.skyDome.setMood(cfg);
-    this.scene.background = new THREE.Color(cfg.fogColor);
+
+    if (this.assets) {
+      // Real Poly Haven .hdr skybox & prefiltered PMREM environment map (balanced per HDR luminance!)
+      this.scene.background = this.assets.hdris[mood];
+      this.scene.environment = this.assets.envMaps[mood];
+      this.scene.backgroundIntensity = mood === 'day' ? 0.68 : mood === 'dusk' ? 0.22 : 0.42;
+      this.scene.environmentIntensity = mood === 'day' ? 0.68 : mood === 'dusk' ? 0.28 : 0.18;
+    }
+
     (this.scene.fog as THREE.FogExp2).color.setHex(cfg.fogColor);
-    (this.scene.fog as THREE.FogExp2).density = cfg.fogDensity;
+    (this.scene.fog as THREE.FogExp2).density = mood === 'dusk' ? 0.00095 : cfg.fogDensity * 0.78;
 
     this.hemiLight.color.setHex(cfg.hemiSky);
     this.hemiLight.groundColor.setHex(cfg.hemiGround);
-    this.hemiLight.intensity = cfg.hemiIntensity;
+    this.hemiLight.intensity = mood === 'day' ? 0.56 : mood === 'dusk' ? 0.34 : 0.28;
 
     this.sunLight.color.setHex(cfg.sunColor);
-    this.sunLight.intensity = cfg.sunIntensity;
+    this.sunLight.intensity = mood === 'day' ? 1.32 : mood === 'dusk' ? 0.52 : 0.40;
 
-    this.renderer.toneMappingExposure = cfg.exposure;
-    this.scene.environmentIntensity = cfg.environmentIntensity;
-    if (this.bloomPass) this.bloomPass.strength = cfg.bloomStrength;
+    this.renderer.toneMappingExposure = mood === 'day' ? 0.80 : mood === 'dusk' ? 0.62 : 0.78;
+    this.postPipeline?.setBloomStrength(cfg.bloomStrength);
 
-    this.world.oceanMat.color.setHex(cfg.oceanColor);
-    this.world.lampHeadMat.emissiveIntensity = cfg.lampEmissiveIntensity;
-    this.world.buildingMat.emissiveIntensity = cfg.buildingEmissiveIntensity;
+    if (this.world) {
+      this.world.oceanMat.color.setHex(cfg.oceanColor);
+      // Adjust wet-road reflection & damp sheen per mood!
+      this.world.wetRoad.setWetness(mood === 'day' ? 0.38 : mood === 'dusk' ? 0.68 : 0.86);
+    }
 
     const allCars = [this.player, ...this.traffic, ...this.rivals];
     for (const c of allCars) {
       if (!c) continue;
       c.rig.headlightBeams.visible = cfg.headlightsOn;
-      c.rig.headlightMat.emissiveIntensity = cfg.headlightsOn ? 2.6 : 1.3;
+      c.rig.headlightPoolMat.opacity = mood === 'night' ? 0.68 : 0.38;
+      c.rig.headlightMat.emissiveIntensity = cfg.headlightsOn ? 2.4 : 1.25;
     }
     this.emitHud();
   }
@@ -449,11 +531,12 @@ export class OpenWorldEngine {
   }
 
   toggleGarage(): void {
+    if (!this.player) return;
     this.garageOpen = !this.garageOpen;
     if (this.garageOpen) {
       this.mapOpen = false;
       this.cameraMode = 'photo';
-      this.photoYaw = this.player.state.yaw - 0.58;
+      this.photoYaw = this.player.state.yaw - 0.62;
       this.photoPitch = 0.22;
     } else if (this.cameraMode === 'photo') {
       this.cameraMode = 'chase';
@@ -470,7 +553,7 @@ export class OpenWorldEngine {
   togglePause(): void {
     if (this.mode === 'playing') {
       if (this.mapOpen) { this.mapOpen = false; this.emitHud(); return; }
-      if (this.garageOpen) { this.garageOpen = false; this.emitHud(); return; }
+      if (this.garageOpen) { this.toggleGarage(); return; }
       this.mode = 'paused';
       document.body.dataset.state = 'paused';
       this.clearHeld();
@@ -491,36 +574,42 @@ export class OpenWorldEngine {
   }
 
   cycleCamera(): void {
+    if (!this.player) return;
     const modes: OpenCameraMode[] = ['chase', 'low', 'hood', 'photo'];
     const next = modes[(modes.indexOf(this.cameraMode) + 1) % modes.length];
     this.cameraMode = next;
     if (next === 'photo') {
-      this.photoYaw = this.player.state.yaw + Math.PI - 0.65;
-      this.photoPitch = 0.24;
+      this.photoYaw = this.player.state.yaw - 0.62;
+      this.photoPitch = 0.22;
     }
     this.emitHud();
   }
 
   togglePhotoCam(): void {
+    if (!this.player) return;
     if (this.cameraMode === 'photo') {
       this.cameraMode = 'chase';
     } else {
       this.cameraMode = 'photo';
-      this.photoYaw = this.player.state.yaw + Math.PI - 0.65;
-      this.photoPitch = 0.24;
+      this.photoYaw = this.player.state.yaw - 0.62;
+      this.photoPitch = 0.22;
     }
     this.emitHud();
   }
 
   resetToNearestRoad(): void {
+    if (!this.player) return;
     const q = this.map.queryNearestRoad(this.player.state.x, this.player.state.z);
-    const s = this.player.state;
-    s.x = q.sample.x;
-    s.y = q.sample.y;
-    s.z = q.sample.z;
-    s.vx = 0; s.vy = 0; s.vz = 0; s.speed = 0;
-    s.yaw = Math.atan2(q.sample.tx, q.sample.tz);
-    s.airborne = false;
+    const yaw = Math.atan2(q.sample.tx, q.sample.tz);
+    this.physics?.teleportPlayer(q.sample.x, q.sample.y, q.sample.z, yaw);
+    this.player.state.x = q.sample.x;
+    this.player.state.y = q.sample.y;
+    this.player.state.z = q.sample.z;
+    this.player.state.vx = 0;
+    this.player.state.vy = 0;
+    this.player.state.vz = 0;
+    this.player.state.speed = 0;
+    this.player.state.yaw = yaw;
     this.showCue('RESET', 0.8);
   }
 
@@ -539,6 +628,7 @@ export class OpenWorldEngine {
   }
 
   launchEvent(eventId: string): void {
+    if (!this.assets) return;
     const ev = this.map.events.find((e) => e.id === eventId);
     if (!ev) return;
     this.audio.unlock();
@@ -556,6 +646,7 @@ export class OpenWorldEngine {
 
     this.spawnPlayer(ev.x, ev.y, ev.z, ev.yaw);
     this.clearRivals();
+
     if (ev.type === 'circuit' || ev.type === 'sprint') {
       const rivalIds: CarClassId[] = ['hypercar', 'muscle', 'gt-sedan'];
       const rivalColors = ['#2e5c8a', '#e6e8eb', '#2b6e52'];
@@ -565,26 +656,22 @@ export class OpenWorldEngine {
       const fz = Math.cos(ev.yaw);
       for (let i = 0; i < 3; i++) {
         const spec = getCarSpec(rivalIds[i]);
-        const rig = buildCarModel(
+        const rig = instantiateGlbCar(
+          this.assets,
           spec,
           { name: 'Rival', hex: rivalColors[i], caliper: '#ff9f0a', accent: '#16181c' },
-          this.textures,
-          false,
+          true,
         );
         rig.headlightBeams.visible = MOOD_CONFIGS[this.mood].headlightsOn;
         this.scene.add(rig.root);
         const side = i % 2 === 0 ? -3.0 : 3.0;
         const back = i < 2 ? 6.0 : -4.0;
-        const st = createOpenCarState(
-          `rival-${i}`,
-          spec,
-          ev.x + rx * side + fx * back,
-          ev.y,
-          ev.z + rz * side + fz * back,
-          ev.yaw,
-        );
+        const x = ev.x + rx * side + fx * back;
+        const z = ev.z + rz * side + fz * back;
+        const id = `rival-${i}`;
+        this.physics?.registerKinematicVehicle(id, 'rival', x, ev.y, z, ev.yaw);
         this.rivals.push({
-          state: st,
+          state: makeVehicleState(id, x, ev.y, z, ev.yaw),
           rig,
           specId: spec.id,
           roadId: ev.roadId,
@@ -601,10 +688,15 @@ export class OpenWorldEngine {
     this.emitHud();
   }
 
+  retryActiveEvent(): void {
+    const id = this.activeEvent?.id;
+    if (id) this.launchEvent(id);
+  }
+
   cancelEvent(): void {
     this.activeEvent = null;
     this.eventCountdown = 0;
-    this.eventMarkerMesh.visible = false;
+    if (this.eventMarkerMesh) this.eventMarkerMesh.visible = false;
     this.clearRivals();
     this.finishSummary = null;
     this.mode = 'playing';
@@ -698,7 +790,7 @@ export class OpenWorldEngine {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
-    if (this.composer) this.composer.setSize(w, h);
+    this.postPipeline?.setSize(w, h);
   }
 
   // ---- Loop & Simulation ----
@@ -726,38 +818,36 @@ export class OpenWorldEngine {
   }
 
   private tick(): void {
-    if (this.disposed) return;
+    if (this.disposed || !this.ready || !this.player || !this.world) return;
     const now = performance.now();
     const dt = Math.min(Math.max((now - this.lastTime) / 1000, 0.001), 0.05);
     this.lastTime = now;
 
     this.world.oceanUniforms.uTime.value += dt;
-    this.world.lighthouseBeacon.rotation.y += dt * 0.9;
-    this.world.eventBeacons.forEach((b, idx) => {
-      b.ring.rotation.z += dt * 0.7;
-      const pulse = 1 + Math.sin(now * 0.003 + idx) * 0.05;
-      b.ring.scale.setScalar(pulse);
+    this.world.eventRings.forEach((er, idx) => {
+      const s = 1 + Math.sin(now * 0.003 + idx) * 0.04;
+      er.mesh.scale.setScalar(s);
     });
 
     if (this.carSwitchAnim < 1.0) {
       this.carSwitchAnim = Math.min(1.0, this.carSwitchAnim + dt * 4.5);
-      const s = 0.86 + Math.sin(this.carSwitchAnim * Math.PI * 0.5) * 0.14;
+      const s = 0.88 + Math.sin(this.carSwitchAnim * Math.PI * 0.5) * 0.12;
       this.player.rig.root.scale.setScalar(s);
     }
 
     if (this.mode === 'title') {
-      this.orbitAngle += dt * 0.16;
+      this.orbitAngle += dt * 0.18;
       this.updateTitleCamera();
       this.syncSunTarget(this.player.state.x, this.player.state.y, this.player.state.z);
     } else if (this.mode === 'playing') {
       this.stepSimulation(dt);
       this.updatePlayCamera(dt);
-      this.effects.update(dt);
+      this.effects?.update(dt);
       this.syncSunTarget(this.player.state.x, this.player.state.y, this.player.state.z);
     }
 
     this.trauma = Math.max(0, this.trauma - dt * 2.0);
-    if (this.composer) this.composer.render();
+    if (this.postPipeline) this.postPipeline.render();
     else this.renderer.render(this.scene, this.camera);
 
     this.hudAccum += dt;
@@ -769,6 +859,7 @@ export class OpenWorldEngine {
   }
 
   private stepSimulation(dt: number): void {
+    if (!this.player || !this.physics) return;
     const canDrive = !this.mapOpen && !(this.activeEvent && this.eventCountdown > 0);
     if (this.activeEvent && this.eventCountdown > 0) {
       this.eventCountdown = Math.max(0, this.eventCountdown - dt);
@@ -804,62 +895,79 @@ export class OpenWorldEngine {
       drift: this.input.drift || this.touch.drift,
       boost: this.input.boost || this.touch.boost,
     };
+    const effectiveInput: OpenInputState = canDrive
+      ? merged
+      : { throttle: false, brake: true, left: false, right: false, drift: false, boost: false };
 
-    const q = this.map.queryNearestRoad(this.player.state.x, this.player.state.z);
-    const gr = this.map.sampleGroundOrRampHeight(this.player.state.x, this.player.state.z, q);
-    stepOpenCarPhysics(
-      this.player.state,
-      merged,
-      pSpec,
-      { height: gr.height, surface: q.surface, onRamp: gr.onRamp, rampSlopeVyBoost: gr.rampSlopeVyBoost },
+    const ps = this.player.state;
+    const roadQ = this.map.queryNearestRoad(ps.x, ps.z);
+    const gInfo = this.map.sampleGroundOrRampHeight(ps.x, ps.z, roadQ);
+
+    // Step decoupled Rapier3D physics engine!
+    const t = this.physics.step(dt, {
+      ...effectiveInput,
+      boost: effectiveInput.boost && ps.boost > 0.04,
+    }, pSpec, gInfo.height);
+
+    ps.x = t.x;
+    ps.y = t.y;
+    ps.z = t.z;
+    ps.yaw = t.yaw;
+    ps.vx = t.vx;
+    ps.vy = t.vy;
+    ps.vz = t.vz;
+    ps.speed = t.speed;
+    ps.airborne = !t.grounded;
+    ps.surface = roadQ.surface;
+    ps.boosting = effectiveInput.boost && ps.boost > 0.04;
+    ps.drifting = effectiveInput.drift && Math.abs(ps.speed) > 9 && t.grounded;
+    ps.steerAngle = THREE.MathUtils.damp(
+      ps.steerAngle,
+      ((effectiveInput.left ? 1 : 0) - (effectiveInput.right ? 1 : 0)) * 0.42,
+      10,
       dt,
-      canDrive,
     );
+    ps.wheelSpin += (ps.speed / 0.34) * dt;
+    const gearInfo = computeGear(Math.abs(ps.speed) * 3.6, pSpec.topSpeedKmh);
+    ps.gear = gearInfo.gear;
+    ps.rpmNorm = gearInfo.rpmNorm;
+    ps.pitch = THREE.MathUtils.damp(ps.pitch, (effectiveInput.brake ? 0.028 : effectiveInput.throttle ? -0.022 : 0) * pSpec.suspensionSoftness, 9, dt);
+    ps.roll = THREE.MathUtils.damp(ps.roll, ps.steerAngle * Math.min(1, Math.abs(ps.speed) / 36) * 0.14 * pSpec.suspensionSoftness, 8, dt);
 
-    if (this.player.state.lastAirReward > 0) {
-      this.showCue('AIRTIME +BOOST', 1.1);
-      this.audio.playTone(620, 0.2, 0.14);
-    }
-    if (this.player.state.wallImpact > 0.16) {
-      this.trauma = Math.min(1, this.trauma + this.player.state.wallImpact * 0.4);
-      this.audio.playImpact(this.player.state.wallImpact);
-    }
+    if (ps.boosting) ps.boost = Math.max(0, ps.boost - dt * 0.38);
+    else if (ps.drifting) ps.boost = Math.min(1, ps.boost + dt * 0.24);
+    else ps.boost = Math.min(1, ps.boost + dt * 0.05);
 
-    // Zone detection banner
-    if (q.zone !== this.lastZone) {
-      this.lastZone = q.zone;
-      this.showZoneBanner(q.zone);
+    // Zone transition fade-in banner
+    if (roadQ.zone !== this.lastZone) {
+      this.lastZone = roadQ.zone;
+      if (!this.activeEvent) this.showZoneBanner(roadQ.zone);
     }
 
     // Drift live scoring
-    if (this.player.state.drifting && !this.player.state.airborne && Math.abs(this.player.state.speed) > 12) {
+    if (ps.drifting && Math.abs(ps.speed) > 10) {
       this.driftActive = true;
-      this.driftIdleTimer = 1.6;
-      const pts = Math.abs(this.player.state.speed) * (this.player.state.slipAngle + 0.25) * 42 * dt;
-      this.driftScore += pts * this.driftMult;
-      this.driftMult = Math.min(5, 1 + Math.floor(this.driftScore / 450) * 0.5);
+      this.driftIdleTimer = 0;
+      this.driftMult = Math.min(5, 1 + Math.floor(this.driftScore / 1500) * 0.5);
+      this.driftScore += Math.abs(ps.speed) * 1.45 * this.driftMult * dt;
     } else if (this.driftActive) {
-      this.driftIdleTimer -= dt;
-      if (this.driftIdleTimer <= 0) {
-        const finalScore = Math.round(this.driftScore);
-        if (finalScore >= 250 && recordDriftScore(this.records, finalScore)) {
-          this.showCue(`BEST DRIFT ${finalScore}`, 1.8);
+      this.driftIdleTimer += dt;
+      if (this.driftIdleTimer > 1.8) {
+        if (this.driftScore >= 200) {
+          const isBest = recordDriftScore(this.records, this.driftScore);
+          if (isBest) this.showCue(`DRIFT ${Math.round(this.driftScore)} · NEW BEST`, 1.8);
         }
-        this.driftActive = false;
         this.driftScore = 0;
         this.driftMult = 1;
+        this.driftActive = false;
       }
     }
 
-    // Speed trap detection
+    // Speed Traps
     for (const st of this.map.speedTraps) {
-      if ((this.trapCooldowns[st.id] ?? 0) > 0) {
-        this.trapCooldowns[st.id] -= dt;
-        continue;
-      }
-      const dist = Math.hypot(this.player.state.x - st.x, this.player.state.z - st.z);
-      if (dist < 10.5) {
-        const kmh = Math.round(Math.abs(this.player.state.speed) * 3.6);
+      if ((this.trapCooldowns[st.id] ?? 0) > 0) this.trapCooldowns[st.id] -= dt;
+      if ((this.trapCooldowns[st.id] ?? 0) <= 0 && Math.hypot(ps.x - st.x, ps.z - st.z) < st.width * 0.6) {
+        const kmh = Math.round(Math.abs(ps.speed) * 3.6);
         const isBest = recordSpeedTrap(this.records, st.id, kmh);
         this.showCue(isBest ? `${kmh} KM/H · NEW BEST` : `${kmh} KM/H`, 1.7);
         this.audio.playTone(isBest ? 920 : 720, 0.2, 0.14);
@@ -867,33 +975,30 @@ export class OpenWorldEngine {
       }
     }
 
-    // Traffic cruising & Near-Miss bonus!
+    // Kinematic AI Traffic synced to Rapier3D colliders + Near-Miss boost
     for (const tv of this.traffic) {
       if (!tv.roadId || tv.roadT === undefined) continue;
       const road = this.map.getRoad(tv.roadId);
       const speed = tv.cruiseSpeed ?? 16;
       tv.roadT = (tv.roadT + (speed * dt) / Math.max(10, road.length)) % 1;
       const pt = this.map.getRoadPoint(tv.roadId, tv.roadT);
-      tv.state.x = pt.x + pt.rx * (tv.laneOffset ?? 4);
+      const tx = pt.x + pt.rx * (tv.laneOffset ?? 4);
+      const tz = pt.z + pt.rz * (tv.laneOffset ?? 4);
+      const tyaw = Math.atan2(pt.tx, pt.tz);
+      tv.state.x = tx;
       tv.state.y = pt.y;
-      tv.state.z = pt.z + pt.rz * (tv.laneOffset ?? 4);
-      tv.state.yaw = Math.atan2(pt.tx, pt.tz);
-      tv.state.vx = pt.tx * speed;
-      tv.state.vz = pt.tz * speed;
+      tv.state.z = tz;
+      tv.state.yaw = tyaw;
       tv.state.speed = speed;
       tv.state.wheelSpin += (speed / 0.34) * dt;
-      if ((tv.nearMissCooldown ?? 0) > 0) tv.nearMissCooldown! -= dt;
+      this.physics.updateKinematicVehicle(tv.state.id, 'traffic', tx, pt.y, tz, tyaw);
 
-      const imp = resolveOpenCarCollision(this.player.state, tv.state, pSpec.mass, 1.2, 2.45);
-      if (imp > 0.12) {
-        this.trauma = Math.min(1, this.trauma + imp * 0.42);
-        this.audio.playImpact(imp);
-        this.effects.emitSparks(this.player.state.x, this.player.state.y, this.player.state.z, 6);
-      } else if ((tv.nearMissCooldown ?? 0) <= 0 && Math.abs(this.player.state.speed) > 22) {
-        const dist = Math.hypot(this.player.state.x - tv.state.x, this.player.state.z - tv.state.z);
-        if (dist < 4.4 && dist > 2.45) {
+      if ((tv.nearMissCooldown ?? 0) > 0) tv.nearMissCooldown! -= dt;
+      if ((tv.nearMissCooldown ?? 0) <= 0 && Math.abs(ps.speed) > 22) {
+        const dist = Math.hypot(ps.x - tx, ps.z - tz);
+        if (dist < 4.5 && dist > 2.4) {
           tv.nearMissCooldown = 3.0;
-          this.player.state.boost = Math.min(1, this.player.state.boost + 0.14);
+          ps.boost = Math.min(1, ps.boost + 0.14);
           this.showCue('NEAR MISS +BOOST', 1.0);
           this.audio.playTone(760, 0.12, 0.1);
         }
@@ -901,7 +1006,7 @@ export class OpenWorldEngine {
       this.syncVehicleMesh(tv, dt, false);
     }
 
-    // Active Race AI rivals & waypoint checking
+    // Active Race AI Rivals & Waypoints
     if (this.activeEvent && this.eventCountdown <= 0) {
       for (const rv of this.rivals) {
         if (!rv.roadId || rv.roadT === undefined) continue;
@@ -913,17 +1018,20 @@ export class OpenWorldEngine {
           : Math.min(0.99, rv.roadT + deltaT);
         rv.progress = (rv.progress ?? 0) + deltaT;
         const pt = this.map.getRoadPoint(rv.roadId, rv.roadT);
-        rv.state.x = pt.x + pt.rx * (rv.laneOffset ?? 0);
+        const rx = pt.x + pt.rx * (rv.laneOffset ?? 0);
+        const rz = pt.z + pt.rz * (rv.laneOffset ?? 0);
+        const ryaw = Math.atan2(pt.tx, pt.tz);
+        rv.state.x = rx;
         rv.state.y = pt.y;
-        rv.state.z = pt.z + pt.rz * (rv.laneOffset ?? 0);
-        rv.state.yaw = Math.atan2(pt.tx, pt.tz);
+        rv.state.z = rz;
+        rv.state.yaw = ryaw;
         rv.state.wheelSpin += (targetSpeed / 0.34) * dt;
-        resolveOpenCarCollision(this.player.state, rv.state, pSpec.mass, 1.05, 2.45);
+        this.physics.updateKinematicVehicle(rv.state.id, 'rival', rx, pt.y, rz, ryaw);
         this.syncVehicleMesh(rv, dt, false);
       }
 
       const wp = this.activeEvent.waypoints[this.eventWaypointIdx];
-      if (wp && Math.hypot(this.player.state.x - wp.x, this.player.state.z - wp.z) < 16) {
+      if (wp && Math.hypot(ps.x - wp.x, ps.z - wp.z) < 16) {
         this.eventWaypointIdx += 1;
         this.audio.playTone(680, 0.1, 0.1);
         if (this.eventWaypointIdx >= this.activeEvent.waypoints.length) {
@@ -941,7 +1049,7 @@ export class OpenWorldEngine {
               score: null,
               isNewBest: isBest,
             };
-            this.eventMarkerMesh.visible = false;
+            if (this.eventMarkerMesh) this.eventMarkerMesh.visible = false;
             this.mode = 'event_finish';
             document.body.dataset.state = 'gameover';
             this.audio.playTone(880, 0.35, 0.2);
@@ -951,66 +1059,56 @@ export class OpenWorldEngine {
       }
     }
 
-    // Reactive breakable cones
-    for (const pr of this.world.reactiveProps) {
-      if (!pr.knocked) {
-        if (Math.hypot(this.player.state.x - pr.x, this.player.state.z - pr.z) < 2.2) {
-          pr.knocked = true;
-          pr.vx = this.player.state.vx * 0.9 + (Math.random() - 0.5) * 4;
-          pr.vy = 4.5 + Math.abs(this.player.state.speed) * 0.14;
-          pr.vz = this.player.state.vz * 0.9 + (Math.random() - 0.5) * 4;
-          pr.vrx = (Math.random() - 0.5) * 14;
-          pr.vrz = (Math.random() - 0.5) * 14;
-        }
-      } else if (pr.y > pr.homeY - 0.5 || pr.vy > 0.1) {
-        pr.vy -= 18 * dt;
-        pr.x += pr.vx * dt;
-        pr.y += pr.vy * dt;
-        pr.z += pr.vz * dt;
-        pr.rx += pr.vrx * dt;
-        pr.rz += pr.vrz * dt;
-        if (pr.y < pr.homeY) { pr.y = pr.homeY; pr.vy = 0; pr.vx *= 0.6; pr.vz *= 0.6; pr.vrx *= 0.6; pr.vrz *= 0.6; }
-        pr.mesh.position.set(pr.x, pr.y, pr.z);
-        pr.mesh.rotation.set(pr.rx, 0, pr.rz);
-      }
-    }
-
     this.syncVehicleMesh(this.player, dt, merged.brake);
     this.audio.update(
       !this.mapOpen,
-      Math.abs(this.player.state.speed) * 3.6,
-      this.player.state.rpmNorm,
-      this.player.state.drifting,
-      this.player.state.surface === 'dirt' || this.player.state.surface === 'grass',
-      this.player.state.boosting,
+      Math.abs(ps.speed) * 3.6,
+      ps.rpmNorm,
+      ps.drifting,
+      ps.surface === 'dirt' || ps.surface === 'grass',
+      ps.boosting,
     );
   }
 
   private updateEventMarker(): void {
-    if (!this.activeEvent || !this.activeEvent.waypoints[this.eventWaypointIdx]) {
-      this.eventMarkerMesh.visible = false;
+    if (!this.eventMarkerMesh || !this.activeEvent || !this.activeEvent.waypoints[this.eventWaypointIdx]) {
+      if (this.eventMarkerMesh) this.eventMarkerMesh.visible = false;
       return;
     }
     const wp = this.activeEvent.waypoints[this.eventWaypointIdx];
-    this.eventMarkerMesh.position.set(wp.x, wp.y + 1.2, wp.z);
+    this.eventMarkerMesh.position.set(wp.x, wp.y + 0.18, wp.z);
     this.eventMarkerMesh.visible = true;
   }
 
   private syncVehicleMesh(v: VehicleEntity, dt: number, braking: boolean): void {
     const s = v.state;
-    v.rig.root.position.set(s.x, s.y, s.z);
+    // Match exact road ribbon yLift from glbWorldBuilder so all 4 tires kiss the asphalt cleanly
+    const q = this.map.queryNearestRoad(s.x, s.z);
+    const roadLift =
+      q.distFromCenter <= q.sample.halfWidth + 1.4
+        ? q.road.id === 'highway'
+          ? 0.085
+          : q.road.id === 'downtown'
+            ? 0.065
+            : q.road.id === 'canyon'
+              ? 0.055
+              : 0.035
+        : 0.01;
+    v.rig.root.position.set(s.x, s.y + roadLift, s.z);
     v.rig.root.rotation.set(0, s.yaw, 0);
     v.rig.bodyGroup.position.y = s.suspensionY;
     v.rig.bodyGroup.rotation.set(s.pitch, 0, s.roll);
     v.rig.wheelPivots.forEach((p) => { p.rotation.y = s.steerAngle; });
     v.rig.wheelSpinners.forEach((sp) => { sp.rotation.x = s.wheelSpin; });
-    v.rig.brakeLightMat.emissiveIntensity = braking ? 3.8 : MOOD_CONFIGS[this.mood].headlightsOn ? 2.1 : 1.1;
+    if (v.rig.steeringWheel) v.rig.steeringWheel.rotation.z = -s.steerAngle * 2.2;
+
+    v.rig.brakeLightMat.emissiveIntensity = braking ? 3.8 : MOOD_CONFIGS[this.mood].headlightsOn ? 2.2 : 1.2;
     v.rig.boostFlameGroup.visible = s.boosting;
     if (s.boosting) {
       v.rig.boostFlameGroup.scale.set(1, 1, 0.85 + Math.random() * 0.55);
     }
 
-    if (v === this.player && dt > 0 && !s.airborne) {
+    if (v === this.player && this.effects && dt > 0 && !s.airborne) {
       const offRoad = s.surface === 'dirt' || s.surface === 'grass';
       if (s.drifting || (offRoad && Math.abs(s.speed) > 9)) {
         const sinY = Math.sin(s.yaw), cosY = Math.cos(s.yaw);
@@ -1041,6 +1139,7 @@ export class OpenWorldEngine {
   }
 
   private findNearbyEvent(): EventMarker | null {
+    if (!this.player) return null;
     const p = this.player.state;
     for (const ev of this.map.events) {
       if (Math.hypot(p.x - ev.x, p.z - ev.z) < 16) return ev;
@@ -1049,7 +1148,7 @@ export class OpenWorldEngine {
   }
 
   private computeRacePosition(): number {
-    if (!this.activeEvent || this.rivals.length === 0) return 1;
+    if (!this.player || !this.activeEvent || this.rivals.length === 0) return 1;
     const wpCount = Math.max(1, this.activeEvent.waypoints.length - 1);
     const totalLaps = this.activeEvent.laps ?? 1;
     const pWp = this.activeEvent.waypoints[this.eventWaypointIdx];
@@ -1067,11 +1166,6 @@ export class OpenWorldEngine {
     return ahead + 1;
   }
 
-  retryActiveEvent(): void {
-    const id = this.activeEvent?.id;
-    if (id) this.launchEvent(id);
-  }
-
   private showZoneBanner(zone: ZoneId): void {
     this.zoneBanner = getZoneLabel(zone);
     this.zoneBannerTimer = 2.6;
@@ -1083,37 +1177,39 @@ export class OpenWorldEngine {
   }
 
   private snapCameraBehindPlayer(): void {
+    if (!this.player) return;
     const p = this.player.state;
     const s = Math.sin(p.yaw), c = Math.cos(p.yaw);
-    this.camPos.set(p.x - s * 7.8, p.y + 3.0, p.z - c * 7.8);
-    this.camLook.set(p.x + s * 14, p.y + 1.35, p.z + c * 14);
+    this.camPos.set(p.x - s * 7.6, p.y + 2.7, p.z - c * 7.6);
+    this.camLook.set(p.x + s * 14, p.y + 1.15, p.z + c * 14);
     this.camera.position.copy(this.camPos);
     this.camera.lookAt(this.camLook);
   }
 
   private updateTitleCamera(): void {
+    if (!this.player) return;
     const p = this.player.state;
-    // Dramatic front-3/4 coastal hero angle showcasing front fascia, headlights, and ocean horizon
-    const angle = p.yaw - 0.62 + Math.sin(this.orbitAngle * 0.44) * 0.45;
-    const dist = 6.9;
-    this.camera.position.set(p.x + Math.sin(angle) * dist, p.y + 1.85, p.z + Math.cos(angle) * dist);
-    this.camera.lookAt(p.x, p.y + 0.95, p.z);
-    this.camera.fov = 50;
+    const angle = p.yaw - 0.62 + Math.sin(this.orbitAngle * 0.42) * 0.42;
+    const dist = 6.2;
+    this.camera.position.set(p.x + Math.sin(angle) * dist, p.y + 1.65, p.z + Math.cos(angle) * dist);
+    this.camera.lookAt(p.x, p.y + 0.85, p.z);
+    this.camera.fov = 46;
     this.camera.updateProjectionMatrix();
   }
 
   private updatePlayCamera(dt: number): void {
+    if (!this.player) return;
     const p = this.player.state;
     if (this.cameraMode === 'photo') {
-      const dist = this.garageOpen ? 6.4 : 6.8;
-      const targetY = this.garageOpen ? p.y + 0.32 : p.y + 0.95; // lifts car clearly above Garage strip!
+      const dist = this.garageOpen ? 5.8 : 6.4;
+      const targetY = this.garageOpen ? p.y + 0.36 : p.y + 0.85;
       this.camera.position.set(
         p.x + Math.sin(this.photoYaw) * Math.cos(this.photoPitch) * dist,
-        p.y + (this.garageOpen ? 0.92 : 1.0) + Math.sin(this.photoPitch) * dist,
+        p.y + (this.garageOpen ? 0.82 : 0.95) + Math.sin(this.photoPitch) * dist,
         p.z + Math.cos(this.photoYaw) * Math.cos(this.photoPitch) * dist,
       );
       this.camera.lookAt(p.x, targetY, p.z);
-      this.camera.fov = 48;
+      this.camera.fov = 45;
       this.camera.updateProjectionMatrix();
       return;
     }
@@ -1121,22 +1217,22 @@ export class OpenWorldEngine {
     const s = Math.sin(p.yaw), c = Math.cos(p.yaw);
     const rx = -c, rz = s;
     const speedRatio = Math.min(1, Math.abs(p.speed) / 80);
-    const targetFov = (this.cameraMode === 'hood' ? 66 : 60) + speedRatio * 10 + (p.boosting ? 6 : 0);
+    const targetFov = (this.cameraMode === 'hood' ? 64 : 56) + speedRatio * 10 + (p.boosting ? 6 : 0);
     this.camera.fov = THREE.MathUtils.damp(this.camera.fov, targetFov, 7, dt);
     this.camera.updateProjectionMatrix();
 
     if (this.cameraMode === 'hood') {
-      this.camera.position.set(p.x + s * 0.65, p.y + 1.24 + p.suspensionY, p.z + c * 0.65);
-      this.camera.lookAt(p.x + s * 32, p.y + 1.12, p.z + c * 32);
+      this.camera.position.set(p.x + s * 0.65, p.y + 1.18 + p.suspensionY, p.z + c * 0.65);
+      this.camera.lookAt(p.x + s * 32, p.y + 1.08, p.z + c * 32);
       return;
     }
 
-    const back = this.cameraMode === 'low' ? 6.0 : 7.6 + speedRatio * 0.9;
-    const height = this.cameraMode === 'low' ? 1.85 : 2.95;
+    const back = this.cameraMode === 'low' ? 5.6 : 7.0 + speedRatio * 0.9;
+    const height = this.cameraMode === 'low' ? 1.65 : 2.55;
     const lead = -p.steerAngle * 2.0;
 
     _camDesired.set(p.x - s * back, p.y + height, p.z - c * back);
-    _lookTarget.set(p.x + s * 15 + rx * lead, p.y + 1.25, p.z + c * 15 + rz * lead);
+    _lookTarget.set(p.x + s * 15 + rx * lead, p.y + 1.1, p.z + c * 15 + rz * lead);
 
     this.camPos.lerp(_camDesired, 1 - Math.exp(-8.5 * dt));
     this.camLook.lerp(_lookTarget, 1 - Math.exp(-12.5 * dt));
@@ -1159,8 +1255,8 @@ export class OpenWorldEngine {
   }
 
   private emitHud(): void {
-    const p = this.player.state;
-    const pMap = this.map.toMapNormalized(p.x, p.z);
+    const p = this.player?.state;
+    const pMap = p ? this.map.toMapNormalized(p.x, p.z) : { x: 0.5, y: 0.5 };
     const nearby = !this.activeEvent ? this.findNearbyEvent() : null;
 
     const entities: MinimapEntity[] = [
@@ -1185,19 +1281,19 @@ export class OpenWorldEngine {
 
     this.onHud({
       mode: this.mode,
-      loadingProgress: 1,
-      speedKmh: Math.round(Math.abs(p.speed) * 3.6),
-      gear: p.gear,
-      boost: p.boost,
-      boosting: p.boosting,
-      drifting: p.drifting,
-      airborne: p.airborne,
-      surface: p.surface,
+      loadingProgress: this.loadingProgress,
+      speedKmh: p ? Math.round(Math.abs(p.speed) * 3.6) : 0,
+      gear: p ? p.gear : 1,
+      boost: p ? p.boost : 1,
+      boosting: p ? p.boosting : false,
+      drifting: p ? p.drifting : false,
+      airborne: p ? p.airborne : false,
+      surface: p ? p.surface : 'asphalt',
       zone: this.lastZone,
       zoneBanner: this.zoneBanner,
       playerMapX: pMap.x,
       playerMapY: pMap.y,
-      playerYaw: p.yaw,
+      playerYaw: p ? p.yaw : 0,
       carId: this.currentCarId,
       paintIndex: this.currentPaintIdx,
       mood: this.mood,
@@ -1247,10 +1343,11 @@ export class OpenWorldEngine {
     this.player?.rig.dispose();
     this.traffic.forEach((t) => t.rig.dispose());
     this.rivals.forEach((r) => r.rig.dispose());
-    this.effects.dispose();
-    this.world.dispose();
-    this.textures.dispose();
-    this.envTarget.dispose();
+    this.effects?.dispose();
+    this.world?.dispose();
+    this.assets?.dispose();
+    this.physics?.dispose();
+    this.postPipeline?.dispose();
     this.audio.dispose();
     this.renderer.dispose();
     if (this.mountEl.contains(this.renderer.domElement)) {

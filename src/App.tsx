@@ -60,14 +60,28 @@ export default function App() {
       {/* Isolated WebGL canvas host */}
       <div ref={mountRef} className="fixed inset-0 h-full w-full" />
 
-      {hud?.mode === 'title' && (
+      {(!hud || hud.loadingProgress < 1) && (
+        <div className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-[#0A0A0C]">
+          <span className="mb-4 text-[22px] font-semibold tracking-[0.22em] text-[#F5F5F7]">
+            SOLARIS
+          </span>
+          <div className="h-[2px] w-48 overflow-hidden rounded-full bg-white/14">
+            <div
+              className="h-full rounded-full bg-[#FF9F0A] transition-[width] duration-200"
+              style={{ width: `${Math.round((hud?.loadingProgress ?? 0.06) * 100)}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      {hud && hud.loadingProgress >= 1 && hud.mode === 'title' && (
         <OpenTitleOverlay
           onDrive={() => engine?.enterDriveMode(true)}
           onGarage={() => engine?.openGarageFromTitle()}
         />
       )}
 
-      {hud && hud.mode !== 'title' && (
+      {hud && hud.loadingProgress >= 1 && hud.mode !== 'title' && (
         <OpenHud
           hud={hud}
           roadPaths={roadPaths}
